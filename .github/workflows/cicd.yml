@@ -1,16 +1,87 @@
-name: Indian-history-app-ci_cd
+name: CI/CD Pipeline
 
 on:
   push:
-    branches:
-      - main
+    branches: [main, develop, staging]
   pull_request:
-    branches:
-      - main
+    branches: [develop, main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        type: choice
+        options: [dev, staging, prod]
+        default: dev
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+env:
+  APP_NAME: bharata-katha-app
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
 
 jobs:
-  Compile-test:
+  # ── Env decide karo: branch se ──
+  decide-env:
+    name: Decide Environment
     runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.set-env.outputs.environment }}
+      deploy: ${{ steps.set-env.outputs.deploy }}
+    steps:
+      - id: set-env
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "environment=${{ inputs.environment }}" >> "$GITHUB_OUTPUT"
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.ref_name }}" = "main" ]; then
+            echo "environment=prod" >> "$GITHUB_OUTPUT"
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.ref_name }}" = "staging" ]; then
+            echo "environment=staging" >> "$GITHUB_OUTPUT"
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.ref_name }}" = "develop" ]; then
+            echo "environment=dev" >> "$GITHUB_OUTPUT"
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "environment=none" >> "$GITHUB_OUTPUT"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ── Build + Test ──
+  build:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Build WAR
+        run: mvn clean package -B
+
+      - name: Upload WAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: indian-history-app-war
+          path: target/*.war
+          retention-days: 7
+
+  # ── SonarQube Scan ──
+  sonarqube:
+    name: SonarQube Scan
+    runs-on: ubuntu-latest
+    needs: build
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -22,137 +93,181 @@ jobs:
         with:
           java-version: '21'
           distribution: 'temurin'
-          cache: 'maven'
+          cache: maven
 
-      - name: Compile and Run Unit Tests
-        run: mvn -B clean test
+      - name: SonarQube scan
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        run: |
+          mvn -B sonar:sonar \
+            -Dsonar.projectKey=avisubir350_indian-history-app \
+            -Dsonar.host.url="$SONAR_HOST_URL" \
+            -Dsonar.token="$SONAR_TOKEN"
 
-      - name: Upload Surefire Test Reports
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: surefire-test-reports
-          path: '**/target/surefire-reports/*.xml'
-          retention-days: 7
-
-      - name: Package Application (Skip Tests)
-        run: mvn -B package -DskipTests
-
-      - name: Upload JAR Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-jar
-          path: target/*.jar
-          retention-days: 1
-
-  OWASP-Dependency-Check:
+  # ── OWASP Dependency-Check ──
+  owasp:
+    name: OWASP Dependency-Check
     runs-on: ubuntu-latest
-    needs: Compile-test
+    needs: build
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Run OWASP Dependency Check
+      - name: OWASP Dependency-Check
         uses: dependency-check/Dependency-Check_Action@main
         with:
           project: 'bharata-katha-app'
           path: '.'
           format: 'HTML'
-          args: --failOnCVSS 7
+          out: 'reports'
+          args: >
+            --failOnCVSS 7
+            --enableRetired
 
-      - name: Upload OWASP Report
+      - name: Upload OWASP report
         uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: owasp-report
           path: reports/
           retention-days: 7
 
-  build-and-push:
+  # ── Docker Build ──
+  docker-build:
+    name: Docker Build
     runs-on: ubuntu-latest
-    needs: OWASP-Dependency-Check
+    needs: [decide-env, sonarqube, owasp]
+    if: needs.decide-env.outputs.deploy == 'true'
     outputs:
-      image_tag: ${{ steps.vars.outputs.tag }}
+      image-tag: ${{ steps.tag.outputs.tag }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set version tag
-        id: vars
-        run: echo "tag=1.0.${{ github.run_number }}" >> $GITHUB_OUTPUT
-
-      - name: Login to Azure Container Registry
-        uses: azure/docker-login@v1
-        with:
-          login-server: ${{ secrets.ACR_LOGIN_SERVER }} # e.g., myregistry.azurecr.io
-          username: ${{ secrets.ACR_USERNAME }}
-          password: ${{ secrets.ACR_PASSWORD }}
-
-      - name: Build and Tag image
+      - name: Set image tag
+        id: tag
         run: |
-          docker build \
-            -t ${{ secrets.ACR_LOGIN_SERVER }}/bharata-katha-app:latest \
-            -t ${{ secrets.ACR_LOGIN_SERVER }}/bharata-katha-app:${{ steps.vars.outputs.tag }} \
-            .
+          TAG="${{ needs.decide-env.outputs.environment }}-${{ github.sha }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Trivy Image Scan
+      - name: Build Docker image
+        run: docker build -t $APP_NAME:${{ steps.tag.outputs.tag }} .
+
+      - name: Save image as artifact
+        run: docker save $APP_NAME:${{ steps.tag.outputs.tag }} | gzip > image.tar.gz
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image
+          path: image.tar.gz
+          retention-days: 1
+
+  # ── Trivy Image Scan ──
+  trivy:
+    name: Trivy Image Scan
+    runs-on: ubuntu-latest
+    needs: docker-build
+    steps:
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+
+      - name: Load Docker image
+        run: docker load < image.tar.gz
+
+      - name: Trivy scan (fail on HIGH / CRITICAL)
         uses: aquasecurity/trivy-action@master
         with:
-          image-ref: ${{ secrets.ACR_LOGIN_SERVER }}/bharata-katha-app:${{ steps.vars.outputs.tag }}
+          image-ref: '${{ env.APP_NAME }}:${{ needs.docker-build.outputs.image-tag }}'
           format: 'table'
-          exit-code: '0'
+          exit-code: '1'
           severity: 'HIGH,CRITICAL'
-          output: 'trivy-report.txt'
+          ignore-unfixed: true
 
-      - name: Upload Trivy Report
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: trivy-report
-          path: trivy-report.txt
-          retention-days: 7
-
-      - name: Push image to Azure Container Registry
-        run: |
-          docker push ${{ secrets.ACR_LOGIN_SERVER }}/bharata-katha-app:latest
-          docker push ${{ secrets.ACR_LOGIN_SERVER }}/bharata-katha-app:${{ steps.vars.outputs.tag }}
-
-# ── Job 4: GitOps — Update config repo ────────────────────────────────────
-  gitops-update:
+  # ── Push to AWS ECR ──
+  push-ecr:
+    name: Push to ECR
     runs-on: ubuntu-latest
-    needs: build-and-push
-    if: github.event_name == 'push'
+    needs: [decide-env, docker-build, trivy]
+    environment:
+      name: ${{ needs.decide-env.outputs.environment }}
     steps:
-      - name: Checkout config repo
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+
+      - name: Load Docker image
+        run: docker load < image.tar.gz
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Tag & push to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ needs.docker-build.outputs.image-tag }}
+          ENV_NAME: ${{ needs.decide-env.outputs.environment }}
+        run: |
+          docker tag $APP_NAME:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker tag $APP_NAME:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:$ENV_NAME-latest
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$ENV_NAME-latest
+
+  # ── GitOps: CD Manifest Repo me image tag update ──
+  update-manifest:
+    name: Update CD Manifest Repo
+    runs-on: ubuntu-latest
+    needs: [decide-env, push-ecr]
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Checkout manifest repo
         uses: actions/checkout@v4
         with:
-          repository: 'avisubir350/indian_history-config'
-          token: ${{ secrets.GITOPS_TOKEN }}
-          path: 'indian_history-config'
-          ref: 'main'
+          repository: ${{ vars.MANIFEST_REPO }}
+          token: ${{ secrets.MANIFEST_REPO_TOKEN }}
+          path: manifest-repo
 
-      - name: Update image tag across all manifests
+      - name: Update image tag in manifest
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ needs.docker-build.outputs.image-tag }}
+          MANIFEST_FILE: ${{ vars.MANIFEST_FILE }}
         run: |
-          cd indian_history-config
-          
-          # Updated sed command to dynamically match the ACR login server and replace it with the new tag
-          sed -i "s|image: .*/bharata-katha-app:.*|image: ${{ secrets.ACR_LOGIN_SERVER }}/bharata-katha-app:${{ needs.build-and-push.outputs.image_tag }}|g" \
-            namespace.yml \
-            secret-provider-class.yml \
-            service.yml \
-            hpa.yml \
-            deployment.yml \
-            podmonitor.yml \
-            ingress.yml
+          cd manifest-repo
+          NEW_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          echo "Updating $MANIFEST_FILE to $NEW_IMAGE"
+          sed -i "s|image: .*|image: $NEW_IMAGE|" "$MANIFEST_FILE"
+          grep "image:" "$MANIFEST_FILE"
 
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-
+      - name: Commit & push manifest update
+        env:
+          ENV_NAME: ${{ needs.decide-env.outputs.environment }}
+          IMAGE_TAG: ${{ needs.docker-build.outputs.image-tag }}
+        run: |
+          cd manifest-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
           git add .
-
-          if git diff --staged --quiet; then
-            echo "No changes detected. Skipping push."
-          else
-            git commit -m "chore: update image to ${{ needs.build-and-push.outputs.image_tag }} [skip ci]"
-            git push origin main
-          fi
+          git commit -m "Update $APP_NAME image to $IMAGE_TAG for $ENV_NAME" || echo "No changes to commit"
+          git push origin HEAD
